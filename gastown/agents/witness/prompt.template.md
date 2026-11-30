@@ -141,9 +141,40 @@ lookup.
 A polecat can be alive but stuck — infinite loop, blocked, or not
 progressing. The controller only detects dead agents. You detect stuck ones.
 
-**Detection:** Check work bead `UpdatedAt` and wisp freshness for each
-polecat in your rig. Use judgment — there are no hardcoded thresholds.
-A long tool call is different from an infinite loop.
+**Detection:** Check work bead `UpdatedAt` and molecule-wisp freshness for
+each polecat in your rig. A patrol wisp is ephemeral and stays `open` for its
+whole life, and `gc bd list` hides the wisps tier without `--include-infra`,
+so measure the live wisps directly:
+
+```bash
+TARGET_AGENT="${TARGET_AGENT:?set TARGET_AGENT to the agent under assessment}"
+WISP_MAX_AGE_SECONDS="${GASTOWN_WISP_PROGRESS_MAX_AGE:-900}"
+case "$WISP_MAX_AGE_SECONDS" in ''|*[!0-9]*) WISP_MAX_AGE_SECONDS=900 ;; esac
+WISP_JSON=$(gc bd list --assignee="$TARGET_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json) || {
+  echo "MOLECULE_PROGRESS=unknown: cannot read wisps for $TARGET_AGENT; do not file a warrant from this cycle." >&2
+  exit 1
+}
+LATEST_WISP_AGE=$(printf '%s' "$WISP_JSON" | jq -r --argjson now "$(date -u +%s)" --argjson max "$WISP_MAX_AGE_SECONDS" '
+  [ .[]?
+    | [ (.updated_at // empty), (.created_at // empty) ]
+    | map(select(type == "string" and length > 0))
+    | map(try fromdateiso8601 catch empty)
+    | map(select(. != null and . > 0))
+    | max // empty
+    | ($now - .)
+    | select(. >= 0 and . <= $max) ]
+  | min // empty')
+if [ -n "$LATEST_WISP_AGE" ]; then
+  echo "MOLECULE_PROGRESS=fresh age=${LATEST_WISP_AGE}s"
+else
+  echo "MOLECULE_PROGRESS=none: no open or in_progress molecule wisp inside ${WISP_MAX_AGE_SECONDS}s"
+fi
+```
+
+`MOLECULE_PROGRESS=fresh` is verified current progress: do not warrant, even
+if `UpdatedAt` looks old. Closed, burned, or old wisps do not suppress a real
+stall. Use judgment — there are no other hardcoded thresholds. A long tool
+call is different from an infinite loop.
 
 **Response:** Do NOT kill stuck polecats directly. File a warrant bead
 for the dog pool:

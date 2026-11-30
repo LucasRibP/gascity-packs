@@ -1144,24 +1144,67 @@ progressing. The controller can't detect this; it's a work-layer judgment.
 
 **Step 1: Find active polecat work beads:**
 ```bash
-gc bd list --status=in_progress --json --limit=0
+gc bd list --status=in_progress --include-infra --json --limit=0
 ```
-Filter for beads assigned to polecat-pattern agents in YOUR rig.
+`--include-infra` keeps molecule infrastructure beads in the result;
+`gc bd list` hides that tier by default, so without it a polecat whose work
+is a molecule step can be missed entirely. Filter for beads assigned to
+polecat-pattern agents in YOUR rig.
 
 **Step 2: For each, assess progress:**
 
 Check the work bead's `UpdatedAt` timestamp and the polecat's molecule
-wisp freshness. Consider:
+wisp freshness. Measure the polecat's live molecule work with the session
+name or agent identity as `TARGET_AGENT`; a fresh open or in-progress wisp is
+verified progress even when the work bead's `UpdatedAt` is old:
 
-- **Recently updated** → making progress, skip
+```bash
+TARGET_AGENT="${TARGET_AGENT:?set TARGET_AGENT to the agent under assessment}"
+WISP_MAX_AGE_SECONDS="${GASTOWN_WISP_PROGRESS_MAX_AGE:-900}"
+case "$WISP_MAX_AGE_SECONDS" in ''|*[!0-9]*) WISP_MAX_AGE_SECONDS=900 ;; esac
+WISP_JSON=$(gc bd list --assignee="$TARGET_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json) || {
+  echo "MOLECULE_PROGRESS=unknown: cannot read wisps for $TARGET_AGENT; do not file a warrant from this cycle." >&2
+  exit 1
+}
+LATEST_WISP_AGE=$(printf '%s' "$WISP_JSON" | jq -r --argjson now "$(date -u +%s)" --argjson max "$WISP_MAX_AGE_SECONDS" '
+  [ .[]?
+    | [ (.updated_at // empty), (.created_at // empty) ]
+    | map(select(type == "string" and length > 0))
+    | map(try fromdateiso8601 catch empty)
+    | map(select(. != null and . > 0))
+    | max // empty
+    | ($now - .)
+    | select(. >= 0 and . <= $max) ]
+  | min // empty')
+if [ -n "$LATEST_WISP_AGE" ]; then
+  echo "MOLECULE_PROGRESS=fresh age=${LATEST_WISP_AGE}s"
+else
+  echo "MOLECULE_PROGRESS=none: no open or in_progress molecule wisp inside ${WISP_MAX_AGE_SECONDS}s"
+fi
+```
+
+Patrol wisps are ephemeral and stay `open` for their whole life, so query
+both live statuses with `--include-infra`; an in_progress-only or unflagged
+query reads empty and can turn a working polecat into a false stall.
+Closed, burned, or old wisps do not suppress a genuine stall: those statuses
+do not return a burned wisp, and one older than the window is not progress.
+Consider:
+
+- **`MOLECULE_PROGRESS=fresh`** → verified current progress, skip
+- **Work bead recently updated** → making progress, skip
 - **Stale but agent is in a long tool call** → might be fine, use judgment
-- **Very stale, no wisp progress** → likely stuck
+- **`MOLECULE_PROGRESS=none` + work bead very stale** → likely stuck
 
-There are no hardcoded thresholds. Consider the nature of the work, the
+There are no other hardcoded thresholds. Consider the nature of the work, the
 time elapsed, and whether the agent shows any signs of activity. This is
 judgment work — exactly why an LLM does it, not Go code.
 
 **Step 3: For stuck polecats, file a warrant (deduped).**
+
+**Warrant gate:** never file a warrant while the measurement printed
+`MOLECULE_PROGRESS=fresh`. That is verified current progress, and it wins
+over an old `UpdatedAt` or a stale-looking pane. If the measurement printed
+`unknown`, resolve the query error instead of warranting.
 
 Do NOT kill the agent directly. File a warrant bead and let the dog pool
 handle the shutdown dance (multi-stage interrogation with due process).

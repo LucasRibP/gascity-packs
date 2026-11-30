@@ -145,6 +145,46 @@ gc hook
 
 ---
 
+## Judging Deacon Progress
+
+A patrol wisp is ephemeral and stays `open` for its whole life: assigning it
+does not move it to `in_progress`. `gc bd list` also hides the wisps tier
+unless `--include-infra` is passed, so an in_progress-only or unflagged query
+reads empty even while the deacon is actively cycling. Measure the freshest
+live molecule wisp instead:
+
+```bash
+TARGET_AGENT="${TARGET_AGENT:-{{ .BindingPrefix }}deacon}"
+WISP_MAX_AGE_SECONDS="${GASTOWN_WISP_PROGRESS_MAX_AGE:-900}"
+case "$WISP_MAX_AGE_SECONDS" in ''|*[!0-9]*) WISP_MAX_AGE_SECONDS=900 ;; esac
+WISP_JSON=$(gc bd list --assignee="$TARGET_AGENT" --status=open,in_progress --type=molecule --include-infra --limit=0 --json) || {
+  echo "MOLECULE_PROGRESS=unknown: cannot read wisps for $TARGET_AGENT; do not file a warrant from this cycle." >&2
+  exit 1
+}
+LATEST_WISP_AGE=$(printf '%s' "$WISP_JSON" | jq -r --argjson now "$(date -u +%s)" --argjson max "$WISP_MAX_AGE_SECONDS" '
+  [ .[]?
+    | [ (.updated_at // empty), (.created_at // empty) ]
+    | map(select(type == "string" and length > 0))
+    | map(try fromdateiso8601 catch empty)
+    | map(select(. != null and . > 0))
+    | max // empty
+    | ($now - .)
+    | select(. >= 0 and . <= $max) ]
+  | min // empty')
+if [ -n "$LATEST_WISP_AGE" ]; then
+  echo "MOLECULE_PROGRESS=fresh age=${LATEST_WISP_AGE}s"
+else
+  echo "MOLECULE_PROGRESS=none: no open or in_progress molecule wisp inside ${WISP_MAX_AGE_SECONDS}s"
+fi
+```
+
+Only `MOLECULE_PROGRESS=fresh` proves current work. Closed, burned, or older
+wisps do not count, and no warrant may be filed while the measurement says
+`fresh`. With `none`, judge the pane and work bead `UpdatedAt` before resorting
+to a warrant.
+
+---
+
 ## Context Exhaustion
 
 If your context is filling up:
@@ -171,7 +211,7 @@ the formula steps and resumes from the already-assigned wisp.
 | Want to... | Correct command |
 |------------|----------------|
 | View deacon output | `{{ cmd }} session peek {{ .BindingPrefix }}deacon --lines 30` |
-| Check deacon work | `gc bd list --assignee={{ .BindingPrefix }}deacon --status=in_progress --include-infra --json` (without the flag the wisps tier is hidden, so a patrol wisp never shows) |
+| Check deacon work | `gc bd list --assignee={{ .BindingPrefix }}deacon --status=open,in_progress --type=molecule --include-infra --json` (patrol wisps stay open; without the flag the wisps tier is hidden, so a patrol wisp never shows) |
 | Nudge deacon | `{{ cmd }} session nudge {{ .BindingPrefix }}deacon "message"` |
 | File stuck warrant | `gc bd create --type=task --labels=warrant --metadata '{"target":"{{ .BindingPrefix }}deacon","reason":"...","requester":"boot","gc.routed_to":"{{ .BindingPrefix }}dog"}'` |
 | Pour next wisp | `gc bd mol wisp mol-boot-patrol --root-only --var binding_prefix='{{ .BindingPrefix }}'` |
